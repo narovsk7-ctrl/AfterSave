@@ -1,0 +1,888 @@
+"""AfterSave — Telegram-бот для сохранения видео из YouTube, TikTok и Instagram.
+
+Нужны: Python 3.12+, FFmpeg, Deno (для YouTube).
+Установка:
+    pip install "aiogram>=3.22,<4" "yt-dlp[default]>=2026.12.12" "python-dotenv>=1.0,<2"
+Токен — в файле .env рядом с bot.py:
+    BOT_TOKEN=123456:ABC
+Запуск:
+    python bot.py
+Проверка ссылок без Telegram:
+    python bot.py --check "ссылка" ["ссылка" ...]
+"""
+
+import asyncio
+import html
+import json
+import logging
+import os
+import re
+import secrets
+import shutil
+import signal
+import sqlite3
+import sys
+import tempfile
+import time
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.client.telegram import TelegramAPIServer
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramAPIError, TelegramEntityTooLarge, TelegramNetworkError
+from aiogram.filters import CommandStart
+from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from collections import deque
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from dataclasses import dataclass, field
+from dotenv import load_dotenv
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+log = logging.getLogger("aftersave")
+
+# ==================== config.py ====================
+
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
+
+
+def _int(name: str, default: int) -> int:
+    return int(os.getenv(name) or default)
+
+
+@dataclass(frozen=True)
+class Config:
+    bot_token: str
+    api_server: str
+    api_local: bool
+    max_upload_bytes: int
+    max_parallel_downloads: int
+    max_parallel_analyses: int
+    requests_per_hour: int
+    min_interval: int
+    download_timeout: int
+    js_runtime: str
+    download_dir: Path
+    db_path: Path
+
+
+def load_config() -> Config:
+    server = os.getenv("TELEGRAM_API_SERVER", "").strip().rstrip("/")
+    # Облачный Bot API принимает файлы до 50 МБ, локальный сервер — до 2000 МБ.
+    ceiling = 2000 if server else 50
+    limit_mb = min(_int("MAX_UPLOAD_MB", ceiling - (10 if server else 1)), ceiling)
+    return Config(
+        bot_token=os.getenv("BOT_TOKEN", "").strip(),
+        api_server=server,
+        api_local=os.getenv("TELEGRAM_API_LOCAL", "false").lower() in {"1", "true", "yes"},
+        max_upload_bytes=limit_mb * 1024 * 1024,
+        max_parallel_downloads=max(1, _int("MAX_PARALLEL_DOWNLOADS", 2)),
+        max_parallel_analyses=max(1, _int("MAX_PARALLEL_ANALYSES", 4)),
+        requests_per_hour=_int("REQUESTS_PER_HOUR", 30),
+        min_interval=_int("MIN_REQUEST_INTERVAL", 3),
+        download_timeout=_int("DOWNLOAD_TIMEOUT", 1800),
+        js_runtime=os.getenv("JS_RUNTIME", "").strip(),
+        download_dir=BASE_DIR / "downloads",
+        db_path=BASE_DIR / "aftersave.db",
+    )
+
+# ==================== utils/file_size.py ====================
+
+MB = 1024 * 1024
+
+
+def format_size(size: int | None, approx: bool = False) -> str:
+    if not size:
+        return "размер неизвестен"
+    prefix = "≈ " if approx else ""
+    if size >= 1024 * MB:
+        return f"{prefix}{size / (1024 * MB):.2f} ГБ"
+    value = size / MB
+    return f"{prefix}{value:.1f} МБ" if value < 10 else f"{prefix}{value:.0f} МБ"
+
+
+def stream_size(fmt: dict, duration: float | None) -> tuple[int | None, bool]:
+    """Размер одного потока по данным yt-dlp: (байты, приблизительно ли)."""
+    if fmt.get("filesize"):
+        return int(fmt["filesize"]), False
+    if fmt.get("filesize_approx"):
+        return int(fmt["filesize_approx"]), True
+    if fmt.get("tbr") and duration:
+        return int(fmt["tbr"] * 1000 / 8 * duration), True
+    return None, True
+
+
+def is_too_big(size: int | None, approx: bool, limit: int) -> bool:
+    """True только для заведомо слишком большого файла (оценке даём запас 10%)."""
+    if not size:
+        return False
+    return size > (limit * 1.1 if approx else limit)
+
+
+def format_duration(seconds: float | None) -> str:
+    if not seconds:
+        return "неизвестна"
+    hours, rest = divmod(int(seconds), 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{hours}:{minutes:02}:{secs:02}" if hours else f"{minutes}:{secs:02}"
+
+# ==================== utils/validators.py ====================
+
+URL_RE = re.compile(
+    r"(?:https?://)?(?:[\w-]+\.)*(?:youtube\.com|youtu\.be|tiktok\.com|instagram\.com)/[^\s<>\"']+",
+    re.IGNORECASE,
+)
+YT_ID = re.compile(r"[\w-]{11}")
+
+
+def parse_link(text: str) -> tuple[str, str] | None:
+    """Возвращает (платформа, безопасный URL) или None."""
+    match = URL_RE.search(text or "")
+    if not match:
+        return None
+    # Ссылка не должна быть куском чужого адреса: https://evil.com/youtube.com/...
+    start = match.start()
+    if start and not (text[start - 1].isspace() or text[start - 1] in "(<[«\"'"):
+        return None
+    raw = match.group(0).rstrip(".,;:!)]»")
+    if "://" not in raw:
+        raw = "https://" + raw
+    try:
+        url = urlsplit(raw)
+        if url.port or url.username or url.password:
+            return None
+    except ValueError:
+        return None
+    host = (url.hostname or "").lower()
+    for prefix in ("www.", "m."):
+        host = host.removeprefix(prefix)
+    path = url.path
+
+    if host in {"youtube.com", "music.youtube.com", "youtu.be"}:
+        if host == "youtu.be":
+            video_id = path.strip("/").split("/")[0]
+        elif path == "/watch":
+            video_id = parse_qs(url.query).get("v", [""])[0]
+        else:
+            found = re.match(r"/(?:shorts|live|embed)/([\w-]+)", path)
+            video_id = found.group(1) if found else ""
+        if YT_ID.fullmatch(video_id):
+            return "youtube", f"https://www.youtube.com/watch?v={video_id}"
+
+    elif host in {"tiktok.com", "vm.tiktok.com", "vt.tiktok.com"}:
+        short = host != "tiktok.com" and re.match(r"/[\w-]+/?$", path)
+        if short or re.match(r"/(?:@[\w.-]*/video/\d+|t/[\w-]+)", path):
+            return "tiktok", f"https://{url.hostname}{path}"
+
+    elif host == "instagram.com":
+        if re.match(r"/(?:[\w.]+/)?(?:p|reel|reels|tv)/[\w-]+", path):
+            return "instagram", f"https://www.instagram.com{path}"
+
+    return None
+
+# ==================== services/downloader.py ====================
+
+ProgressCallback = Callable[[str, int | None], Awaitable[None]]
+MARK = "AFTERSAVE|"
+
+
+class DownloadError(Exception):
+    """Ошибка, текст которой можно показать пользователю."""
+
+
+class TooLargeError(DownloadError):
+    def __init__(self) -> None:
+        super().__init__("📦 Файл слишком большой для отправки через Telegram. Выбери качество ниже.")
+
+
+@dataclass
+class Option:
+    label: str
+    selector: str
+    size: int | None
+    approx: bool
+
+
+@dataclass
+class Media:
+    platform: str
+    url: str
+    title: str
+    duration: float | None
+    thumbnail: str | None = None
+    options: list[Option] = field(default_factory=list)
+    playlist_item: int | None = None
+
+
+def has_video(fmt: dict) -> bool:
+    if fmt.get("has_drm") or fmt.get("ext") in {"mhtml", "jpg", "png", "webp"}:
+        return False
+    # None означает «кодек неизвестен» (бывает у Instagram), 'none' — дорожки нет.
+    return fmt.get("vcodec") != "none"
+
+
+def has_audio(fmt: dict) -> bool:
+    return fmt.get("acodec") != "none"
+
+
+def best_audio(formats: list[dict]) -> dict | None:
+    audio = [
+        f for f in formats
+        if f.get("vcodec") == "none" and f.get("acodec") not in (None, "none")
+        and not f.get("has_drm") and "drc" not in str(f.get("format_id"))
+    ]
+    if not audio:
+        return None
+    return max(audio, key=lambda f: (
+        f.get("language_preference") or 0,  # оригинальная дорожка, а не дубляж
+        f.get("ext") == "m4a",
+        f.get("abr") or f.get("tbr") or 0,
+    ))
+
+
+def build_option(video: dict, audio: dict | None, duration: float | None, label: str) -> Option:
+    size, approx = stream_size(video, duration)
+    selector = str(video["format_id"])
+    if not has_audio(video) and audio:
+        audio_size, audio_approx = stream_size(audio, duration)
+        size = size + audio_size if size and audio_size else None
+        approx = approx or audio_approx
+        selector += f"+{audio['format_id']}"
+    return Option(label, selector, size, approx)
+
+
+def pick_best(info: dict, platform: str, url: str, limit: int) -> Media:
+    """TikTok и Instagram: один лучший вариант, который помещается в лимит."""
+    formats = info.get("formats") or ([info] if info.get("url") else [])
+    videos = [f for f in formats if has_video(f)]
+    if not videos:
+        raise DownloadError("В этой публикации нет доступного видео.")
+    duration = info.get("duration")
+    audio = best_audio(formats)
+    # yt-dlp сортирует от худшего к лучшему; при равном разрешении берём H.264.
+    ranked = sorted(
+        enumerate(videos),
+        key=lambda p: (
+            min(p[1].get("width") or 0, p[1].get("height") or 0),
+            str(p[1].get("vcodec")).startswith(("avc", "h264")),
+            p[0],
+        ),
+        reverse=True,
+    )
+    for _, video in ranked:
+        video = {**video, "format_id": video.get("format_id") or "best"}
+        option = build_option(video, audio, duration, "Лучшее качество")
+        if not is_too_big(option.size, option.approx, limit):
+            option.selector += "/b"
+            title = info.get("title") or info.get("description") or "Видео"
+            return Media(platform, url, title, duration, info.get("thumbnail"), [option])
+    raise TooLargeError()
+
+
+def friendly_error(output: str) -> str:
+    text = output.lower()
+    rules = [
+        (("confirm you're not a bot", "confirm you’re not a bot"),
+         "YouTube временно не отдаёт видео этому серверу. Попробуй позже."),
+        (("private", "login required", "log in", "sign in", "members-only", "empty media response",
+          "rate-limit reached", "use --cookies"),
+         "🔒 Видео недоступно без авторизации. Такие материалы я не скачиваю."),
+        (("drm",), "Видео защищено DRM, скачать его нельзя."),
+        (("video unavailable", "not available", "removed", "404"),
+         "Видео не найдено или недоступно."),
+        (("unsupported url", "no video"), "По этой ссылке не нашлось видео."),
+    ]
+    for needles, message in rules:
+        if any(n in text for n in needles):
+            return message
+    return "Не получилось обработать видео. Попробуй ещё раз чуть позже."
+
+
+class Downloader:
+    def __init__(self, js_runtime: str = "", timeout: int = 1800) -> None:
+        self.timeout = timeout
+        self.base = [
+            sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-playlist",
+            "--use-extractors", "default,-generic", "--socket-timeout", "30",
+        ]
+        if js_runtime:
+            self.base += ["--js-runtimes", js_runtime]
+
+    async def _spawn(self, args: list[str], stderr: int) -> asyncio.subprocess.Process:
+        return await asyncio.create_subprocess_exec(
+            *self.base, *args, stdout=asyncio.subprocess.PIPE, stderr=stderr,
+            start_new_session=True, limit=1024 * 1024,
+        )
+
+    @staticmethod
+    async def _kill(process: asyncio.subprocess.Process) -> None:
+        # Убиваем всю группу, чтобы вместе с yt-dlp остановился и FFmpeg.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        await process.wait()
+
+    async def extract(self, url: str) -> dict:
+        process = await self._spawn(["-J", "--", url], asyncio.subprocess.PIPE)
+        try:
+            out, err = await asyncio.wait_for(process.communicate(), 90)
+        except TimeoutError:
+            raise DownloadError("Сервис слишком долго не отвечает. Попробуй позже.") from None
+        finally:
+            if process.returncode is None:
+                await self._kill(process)
+        if process.returncode != 0:
+            error = err.decode(errors="replace")
+            log.warning("yt-dlp extract: %s", error[-1500:])
+            raise DownloadError(friendly_error(error))
+        info = json.loads(out)
+        if not info:
+            raise DownloadError("По этой ссылке не нашлось видео.")
+        if info.get("availability") in {"private", "premium_only", "subscriber_only", "needs_auth"}:
+            raise DownloadError("🔒 Видео закрыто настройками доступа, я его не скачиваю.")
+        if info.get("is_live") or info.get("live_status") in {"is_live", "is_upcoming"}:
+            raise DownloadError("Прямые эфиры и премьеры пока не поддерживаются.")
+        return info
+
+    async def download(
+        self, media: Media, option: Option, folder: Path, limit: int, progress: ProgressCallback
+    ) -> Path:
+        args = [
+            "-f", option.selector, "--merge-output-format", "mp4",
+            "-o", str(folder / "video.%(ext)s"), "--newline", "--progress",
+            "--progress-template",
+            f"download:{MARK}%(info.format_id)s|%(info.vcodec)s|%(progress.downloaded_bytes)s|"
+            "%(progress.total_bytes,progress.total_bytes_estimate)s",
+        ]
+        if media.playlist_item:
+            args += ["--yes-playlist", "--playlist-items", str(media.playlist_item)]
+        process = await self._spawn([*args, "--", media.url], asyncio.subprocess.STDOUT)
+        tail: deque[str] = deque(maxlen=40)
+        received: dict[str, int] = {}
+        try:
+            async with asyncio.timeout(self.timeout):
+                while raw := await process.stdout.readline():
+                    line = raw.decode(errors="replace").strip()
+                    if not line.startswith(MARK):
+                        tail.append(line)
+                        continue
+                    fmt, vcodec, done, total = line.removeprefix(MARK).split("|")
+                    if not done.replace(".", "").isdigit():
+                        continue
+                    received[fmt] = int(float(done))
+                    if sum(received.values()) > limit:
+                        raise TooLargeError()
+                    percent = None
+                    if total.replace(".", "").isdigit() and float(total) > 0:
+                        percent = min(100, int(float(done) * 100 / float(total)))
+                    await progress("звук" if vcodec == "none" else "видео", percent)
+                await process.wait()
+        except TimeoutError:
+            raise DownloadError("Загрузка заняла слишком много времени и остановлена.") from None
+        finally:
+            if process.returncode is None:
+                await self._kill(process)
+        output = "\n".join(tail)
+        files = [
+            p for p in folder.iterdir()
+            if p.is_file() and p.suffix not in {".part", ".ytdl"}
+        ]
+        if process.returncode != 0 or not files:
+            log.warning("yt-dlp download: %s", output[-1500:])
+            raise DownloadError(friendly_error(output))
+        return max(files, key=lambda p: p.stat().st_size)
+
+# ==================== services/youtube.py ====================
+
+def _quality(fmt: dict) -> int:
+    note = re.match(r"(\d{3,4})p", fmt.get("format_note") or "")
+    if note:
+        return int(note.group(1))
+    sides = [s for s in (fmt.get("width"), fmt.get("height")) if s]
+    return min(sides) if sides else 0
+
+
+def _rank(fmt: dict) -> tuple:
+    codec = str(fmt.get("vcodec"))
+    compat = next(
+        (score for prefix, score in (("avc", 4), ("h264", 4), ("vp", 2), ("av01", 1))
+         if codec.startswith(prefix)), 0)
+    return (
+        compat,  # H.264 играет в Telegram на всех устройствах
+        str(fmt.get("protocol", "")).startswith("http"),  # обычно известен точный размер
+        fmt.get("language_preference") or 0,
+        has_audio(fmt) is False,
+        fmt.get("tbr") or 0,
+    )
+
+
+def _label(quality: int, premium: bool) -> str:
+    if premium:
+        return f"{quality}p Premium"
+    suffix = {720: " HD", 1080: " Full HD", 1440: " 2K", 2160: " 4K"}.get(quality, "")
+    return f"{quality}p{suffix}"
+
+
+def parse_youtube(info: dict, url: str) -> Media:
+    formats = info.get("formats") or []
+    duration = info.get("duration")
+    audio = best_audio(formats)
+    groups: dict[tuple[int, bool], dict] = {}
+    for fmt in formats:
+        if not has_video(fmt) or not _quality(fmt):
+            continue
+        if not has_audio(fmt) and not audio:
+            continue
+        key = (_quality(fmt), "premium" in (fmt.get("format_note") or "").lower())
+        if key not in groups or _rank(fmt) > _rank(groups[key]):
+            groups[key] = fmt
+    if not groups:
+        raise DownloadError("Не нашлось доступных для скачивания форматов.")
+
+    options = []
+    for (quality, premium), video in sorted(groups.items()):
+        option = build_option(video, audio, duration, _label(quality, premium))
+        # Запасной вариант, если ID формата сменится между анализом и загрузкой.
+        if not premium:
+            option.selector += f"/bv*[height={video.get('height')}]+ba"
+        options.append(option)
+
+    thumbnail = f"https://i.ytimg.com/vi/{info['id']}/hqdefault.jpg" if info.get("id") else None
+    return Media("youtube", url, info.get("title") or "Видео", duration, thumbnail, options)
+
+
+async def analyze_youtube(downloader: Downloader, url: str, limit: int) -> Media:
+    return parse_youtube(await downloader.extract(url), url)
+
+# ==================== services/tiktok.py ====================
+
+async def analyze_tiktok(downloader: Downloader, url: str, limit: int) -> Media:
+    return pick_best(await downloader.extract(url), "tiktok", url, limit)
+
+# ==================== services/instagram.py ====================
+
+def parse_instagram(info: dict, url: str, limit: int) -> Media:
+    if info.get("_type") != "playlist":
+        return pick_best(info, "instagram", url, limit)
+    # Карусель: берём первое видео из поста.
+    for index, entry in enumerate(info.get("entries") or [], start=1):
+        if entry and any(has_video(f) for f in entry.get("formats") or []):
+            media = pick_best(entry, "instagram", url, limit)
+            media.playlist_item = entry.get("playlist_index") or index
+            return media
+    raise DownloadError("В этой публикации нет доступного видео.")
+
+
+async def analyze_instagram(downloader: Downloader, url: str, limit: int) -> Media:
+    return parse_instagram(await downloader.extract(url), url, limit)
+
+# ==================== services/video_processor.py ====================
+
+
+
+@dataclass
+class Prepared:
+    path: Path
+    width: int | None
+    height: int | None
+    duration: int | None
+    thumbnail: Path | None
+
+
+async def _run(*args: str) -> tuple[int, bytes]:
+    process = await asyncio.create_subprocess_exec(
+        *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        out, _ = await process.communicate()
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    return process.returncode, out
+
+
+async def prepare(source: Path) -> Prepared:
+    target = source.with_name("ready.mp4")
+    code, _ = await _run(
+        "ffmpeg", "-y", "-v", "error", "-i", str(source), "-map", "0:v:0", "-map", "0:a:0?",
+        "-c", "copy", "-movflags", "+faststart", str(target))
+    if code != 0:
+        log.warning("Не удалось переупаковать %s, отправляю исходный файл", source.name)
+        target = source
+
+    width = height = duration = None
+    code, out = await _run(
+        "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+        "stream=width,height:format=duration", "-of", "json", str(target))
+    if code == 0:
+        data = json.loads(out)
+        stream = (data.get("streams") or [{}])[0]
+        width, height = stream.get("width"), stream.get("height")
+        duration = int(float(data.get("format", {}).get("duration") or 0)) or None
+
+    thumb = source.with_name("thumb.jpg")
+    code, _ = await _run(
+        "ffmpeg", "-y", "-v", "error", "-i", str(target), "-frames:v", "1",
+        "-vf", "scale=320:320:force_original_aspect_ratio=decrease", "-q:v", "5", str(thumb))
+    return Prepared(target, width, height, duration, thumb if code == 0 and thumb.exists() else None)
+
+# ==================== services/limiter.py ====================
+
+class RateLimiter:
+    def __init__(self, path: Path | str, per_hour: int, min_interval: int) -> None:
+        self.per_hour = per_hour
+        self.min_interval = min_interval
+        # Запросы крошечные и выполняются только из потока event loop.
+        self.db = sqlite3.connect(path)
+        self.db.execute("CREATE TABLE IF NOT EXISTS requests (user_id INTEGER, at REAL)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS requests_user ON requests (user_id, at)")
+
+    def check(self, user_id: int) -> str | None:
+        """Возвращает текст отказа или None (тогда запрос засчитан)."""
+        now = time.time()
+        with self.db:
+            self.db.execute("DELETE FROM requests WHERE at < ?", (now - 3600,))
+            count, last = self.db.execute(
+                "SELECT COUNT(*), MAX(at) FROM requests WHERE user_id = ?", (user_id,)).fetchone()
+            if last and now - last < self.min_interval:
+                return "⏱ Слишком быстро. Подожди пару секунд."
+            if count >= self.per_hour:
+                return "🚦 Достигнут лимит запросов за час. Попробуй позже."
+            self.db.execute("INSERT INTO requests VALUES (?, ?)", (user_id, now))
+        return None
+
+    def close(self) -> None:
+        self.db.close()
+
+# ==================== keyboards/inline.py ====================
+
+CANCEL = InlineKeyboardMarkup(
+    inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="cancel")]])
+
+
+def quality_keyboard(token: str, options: list[Option], limit: int) -> InlineKeyboardMarkup:
+    rows = []
+    for index, option in enumerate(options):
+        mark = "🚫 " if is_too_big(option.size, option.approx, limit) else ""
+        text = f"{mark}{option.label} — {format_size(option.size, option.approx)}"
+        rows.append([InlineKeyboardButton(text=text, callback_data=f"q:{token}:{index}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+# ==================== handlers/start.py ====================
+
+router = Router()
+router.message.filter(F.chat.type == "private")
+
+WELCOME = (
+    "👋 Добро пожаловать в AfterSave!\n\n"
+    "Отправь мне ссылку на видео из YouTube, TikTok или Instagram, и я сохраню его для тебя.\n\n"
+    "⚡ Быстро. Просто. Удобно."
+)
+
+
+@router.message(CommandStart())
+async def start(message: Message) -> None:
+    await message.answer(WELCOME)
+
+# ==================== handlers/download.py ====================
+
+
+ANALYZERS = {"youtube": analyze_youtube, "tiktok": analyze_tiktok, "instagram": analyze_instagram}
+SESSION_TTL = 900
+
+
+@dataclass
+class Session:
+    user_id: int
+    media: Media
+    created: float
+
+
+class Service:
+    """Состояние загрузок: одна активная задача на пользователя и общие лимиты."""
+
+    def __init__(self, config: Config, downloader: Downloader, limiter: RateLimiter) -> None:
+        self.config = config
+        self.downloader = downloader
+        self.limiter = limiter
+        self.tasks: dict[int, asyncio.Task] = {}
+        self.uploading: set[int] = set()
+        self.sessions: dict[str, Session] = {}
+        self.downloads = asyncio.Semaphore(config.max_parallel_downloads)
+        self.analyses = asyncio.Semaphore(config.max_parallel_analyses)
+
+    def busy(self, user_id: int) -> bool:
+        return user_id in self.tasks
+
+    def run(self, user_id: int, coroutine) -> None:
+        task = asyncio.create_task(coroutine)
+        self.tasks[user_id] = task
+        task.add_done_callback(lambda _: self.tasks.pop(user_id, None))
+
+    def remember(self, user_id: int, media: Media) -> str:
+        now = time.monotonic()
+        self.sessions = {k: s for k, s in self.sessions.items() if now - s.created < SESSION_TTL}
+        token = secrets.token_hex(6)
+        self.sessions[token] = Session(user_id, media, now)
+        return token
+
+    async def shutdown(self) -> None:
+        tasks = list(self.tasks.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def show(status: Message, text: str, markup: InlineKeyboardMarkup | None = CANCEL) -> None:
+    with suppress(TelegramAPIError):
+        await status.edit_text(text, reply_markup=markup)
+
+
+async def analyze_and_reply(message: Message, status: Message, service: Service,
+                            platform: str, url: str) -> None:
+    limit = service.config.max_upload_bytes
+    try:
+        async with service.analyses:
+            await show(status, "📊 Получаю информацию о видео…")
+            media = await ANALYZERS[platform](service.downloader, url, limit)
+        if platform != "youtube":
+            await fetch_and_send(message, status, service, media, media.options[0])
+            return
+
+        token = service.remember(message.from_user.id, media)
+        text = (f"🎬 {html.escape(media.title[:700])}\n\n"
+                f"⏱ Длительность: {format_duration(media.duration)}\n\n")
+        if all(is_too_big(o.size, o.approx, limit) for o in media.options):
+            text += f"📦 Все варианты больше лимита отправки ({format_size(limit)})."
+        else:
+            text += "📥 Выбери качество:"
+            if any(is_too_big(o.size, o.approx, limit) for o in media.options):
+                text += f"\n🚫 — больше лимита {format_size(limit)}"
+        keyboard = quality_keyboard(token, media.options, limit)
+        try:
+            await message.answer_photo(media.thumbnail, caption=text, reply_markup=keyboard)
+        except TelegramAPIError:
+            await message.answer(text, reply_markup=keyboard)
+        with suppress(TelegramAPIError):
+            await status.delete()
+    except asyncio.CancelledError:
+        await show(status, "❌ Отменено.", None)
+        raise
+    except DownloadError as error:
+        await show(status, str(error), None)
+    except Exception:
+        log.exception("Ошибка анализа (%s)", platform)
+        await show(status, "⚠️ Произошла ошибка. Попробуй ещё раз.", None)
+
+
+async def fetch_and_send(message: Message, status: Message, service: Service,
+                         media: Media, option: Option) -> None:
+    limit = service.config.max_upload_bytes
+    folder: Path | None = None
+    last_update = 0.0
+    last_text = ""
+
+    async def progress(stream: str, percent: int | None) -> None:
+        nonlocal last_update, last_text
+        text = f"⬇️ Скачиваю {stream}…" + (f" {percent}%" if percent is not None else "")
+        # Telegram ограничивает частоту редактирования сообщений.
+        if text != last_text and time.monotonic() - last_update >= 3:
+            last_update, last_text = time.monotonic(), text
+            await show(status, text)
+
+    try:
+        if service.downloads.locked():
+            await show(status, "🕓 Жду свободного места в очереди…")
+        async with service.downloads:
+            folder = Path(tempfile.mkdtemp(prefix="job-", dir=service.config.download_dir))
+            await show(status, "⬇️ Скачиваю видео…")
+            source = await service.downloader.download(media, option, folder, limit, progress)
+            await show(status, "⏳ Подготавливаю файл…")
+            ready = await prepare(source)
+            size = ready.path.stat().st_size
+            if size > limit:
+                raise TooLargeError()
+
+            caption = html.escape(media.title[:800])
+            if not option.size or option.approx or abs(size - option.size) > option.size * 0.05:
+                caption += f"\n\n📦 Итоговый размер: {format_size(size)}"
+            # Отмену убираем: после начала отправки Telegram уже может получить файл.
+            await show(status, "⏳ Отправляю в Telegram…", None)
+            service.uploading.add(status.chat.id)  # в личке chat.id == user_id
+            thumbnail = FSInputFile(ready.thumbnail) if ready.thumbnail else None
+            if ready.path.suffix == ".mp4":
+                await message.answer_video(
+                    FSInputFile(ready.path), caption=caption, width=ready.width,
+                    height=ready.height, duration=ready.duration, thumbnail=thumbnail,
+                    supports_streaming=True, request_timeout=1800)
+            else:
+                await message.answer_document(
+                    FSInputFile(ready.path), caption=caption, request_timeout=1800)
+            await show(status, "✅ Готово! Видео сохранено через AfterSave.", None)
+    except asyncio.CancelledError:
+        await show(status, "❌ Отменено.", None)
+        raise
+    except DownloadError as error:
+        await show(status, str(error), None)
+    except TelegramEntityTooLarge:
+        await show(status, str(TooLargeError()), None)
+    except TelegramNetworkError:
+        log.exception("Telegram не подтвердил отправку")
+        await show(status, "⚠️ Telegram не подтвердил отправку. Проверь чат перед повтором.", None)
+    except Exception:
+        log.exception("Ошибка загрузки (%s)", media.platform)
+        await show(status, "⚠️ Не удалось отправить видео. Попробуй ещё раз.", None)
+    finally:
+        service.uploading.discard(status.chat.id)
+        if folder:
+            shutil.rmtree(folder, ignore_errors=True)
+
+
+@router.message(F.text)
+async def on_link(message: Message, service: Service) -> None:
+    link = parse_link(message.text)
+    if not link:
+        await message.answer("🔗 Пришли ссылку на видео из YouTube, TikTok или Instagram.")
+        return
+    user_id = message.from_user.id
+    if service.busy(user_id):
+        await message.answer("⏳ Сначала дождись текущей загрузки или отмени её.")
+        return
+    if refusal := service.limiter.check(user_id):
+        await message.answer(refusal)
+        return
+
+    async def job() -> None:
+        status = await message.answer("🔍 Анализирую ссылку…", reply_markup=CANCEL)
+        await analyze_and_reply(message, status, service, *link)
+
+    # Задача регистрируется до первого await, поэтому две ссылки подряд не пройдут.
+    service.run(user_id, job())
+
+
+@router.callback_query(F.data.startswith("q:"))
+async def on_quality(callback: CallbackQuery, service: Service) -> None:
+    _, token, index = callback.data.split(":")
+    session = service.sessions.get(token)
+    if (not session or session.user_id != callback.from_user.id
+            or time.monotonic() - session.created > SESSION_TTL
+            or not isinstance(callback.message, Message)):
+        await callback.answer("Кнопка устарела. Отправь ссылку ещё раз.", show_alert=True)
+        return
+    option = session.media.options[int(index)]
+    limit = service.config.max_upload_bytes
+    if is_too_big(option.size, option.approx, limit):
+        await callback.answer(
+            f"Этот вариант больше лимита {format_size(limit)}. Выбери качество ниже.",
+            show_alert=True)
+        return
+    if service.busy(session.user_id):
+        await callback.answer("Дождись текущей загрузки или отмени её.", show_alert=True)
+        return
+
+    async def job() -> None:
+        with suppress(TelegramAPIError):
+            await callback.answer()
+        status = await callback.message.answer("⬇️ Скачиваю видео…", reply_markup=CANCEL)
+        await fetch_and_send(callback.message, status, service, session.media, option)
+
+    service.run(session.user_id, job())
+
+
+@router.callback_query(F.data == "cancel")
+async def on_cancel(callback: CallbackQuery, service: Service) -> None:
+    task = service.tasks.get(callback.from_user.id)
+    if callback.from_user.id in service.uploading:
+        await callback.answer("Видео уже отправляется, отменить нельзя.")
+    elif task:
+        task.cancel()
+        await callback.answer("Отменяю…")
+    else:
+        await callback.answer("Сейчас нечего отменять.")
+
+# ==================== main.py ====================
+
+async def main() -> None:
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    config = load_config()
+    if not config.bot_token:
+        raise SystemExit("Не задан BOT_TOKEN. Добавь его в файл .env рядом с bot.py.")
+    for tool in ("ffmpeg", "ffprobe"):
+        if not shutil.which(tool):
+            raise SystemExit(f"Не найден {tool}. Установи FFmpeg.")
+    if not (config.js_runtime or shutil.which("deno")):
+        logging.warning("Deno не найден: часть форматов YouTube будет недоступна.")
+
+    # Убираем временные файлы, оставшиеся после аварийной остановки.
+    config.download_dir.mkdir(exist_ok=True)
+    for leftover in config.download_dir.glob("job-*"):
+        shutil.rmtree(leftover, ignore_errors=True)
+
+    session = None
+    if config.api_server:
+        session = AiohttpSession(api=TelegramAPIServer.from_base(
+            config.api_server, is_local=config.api_local))
+    bot = Bot(config.bot_token, session=session,
+              default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+
+    limiter = RateLimiter(config.db_path, config.requests_per_hour, config.min_interval)
+    service = Service(
+        config, Downloader(config.js_runtime, config.download_timeout), limiter)
+    dispatcher = Dispatcher(service=service)
+    dispatcher.include_router(router)
+    dispatcher.shutdown.register(service.shutdown)
+    try:
+        await dispatcher.start_polling(bot)
+    finally:
+        limiter.close()
+        await bot.session.close()
+
+
+# ==================== check.py ====================
+
+async def check(links: list[str]) -> int:
+    config = load_config()
+    downloader = Downloader(config.js_runtime, config.download_timeout)
+    analyzers = ANALYZERS  # те же анализаторы, что и у бота
+    failed = 0
+
+    async def progress(stream: str, percent: int | None) -> None:
+        print(f"\r  {stream}: {percent}%   ", end="", flush=True)
+
+    for text in links:
+        print(f"\n{text}")
+        link = parse_link(text)
+        if not link:
+            print("  FAIL: ссылка не распознана")
+            failed += 1
+            continue
+        platform, url = link
+        limit = config.max_upload_bytes
+        try:
+            media = await analyzers[platform](downloader, url, limit)
+            for option in media.options:
+                print(f"  {option.label}: {format_size(option.size, option.approx)}")
+            fitting = [o for o in media.options if not is_too_big(o.size, o.approx, limit)]
+            if not fitting:
+                print("  OK (анализ): все варианты больше лимита")
+                continue
+            # Для проверки берём самый маленький вариант.
+            with tempfile.TemporaryDirectory() as folder:
+                path = await downloader.download(media, fitting[0], Path(folder), limit, progress)
+                ready = await prepare(path)
+                print(f"\n  OK: {format_size(ready.path.stat().st_size)}, "
+                      f"{ready.width}x{ready.height}")
+        except DownloadError as error:
+            print(f"\n  FAIL: {error}")
+            failed += 1
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--check"] and sys.argv[2:]:
+        sys.exit(asyncio.run(check(sys.argv[2:])))
+    asyncio.run(main())
